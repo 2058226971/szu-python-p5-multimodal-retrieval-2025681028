@@ -4,7 +4,9 @@
 
 - `main.tex`：已填好封面（郑贺元 / 2025681028 / 2026年12月上旬）、正文五节、红色关键标注、GitHub 链接；
 - `figs/architecture.png`：系统架构插图；
-- `make_figure.py`：重新生成插图的脚本（可选）。
+- `make_figure.py`：重新生成插图的脚本（可选）；
+- `make_pdf.py`：本机没有 XeLaTeX 时，用 reportlab 生成等效 PDF 的脚本；
+- `main.pdf`：已经生成的提交版 PDF（共 4 页，含封面与批阅页，正文 2 页）。
 
 ## 使用方法
 
