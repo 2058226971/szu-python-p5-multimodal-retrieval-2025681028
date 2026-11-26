@@ -1,0 +1,13 @@
+# Course-provided large files (download from project4-学生版.zip)
+p4/openclip.npz
+p4/data.csv
+final-project/model/openclip.npz
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS
+.DS_Store
+Thumbs.db

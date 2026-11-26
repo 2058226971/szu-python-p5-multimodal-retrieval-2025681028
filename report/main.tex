@@ -1,0 +1,171 @@
+% ============================================================ %
+% 深圳大学实验报告模板（SZU Experiment Report Template）
+% 本项目：Python 程序设计 Project 5 — 图文多模态检索系统
+% 基于 ChaoFan996/Experiment-Report-Template-SZU 修改
+% ============================================================ %
+\documentclass[a4paper,12pt]{article}
+
+% ----------------------------
+% 中文与字体支持
+% ----------------------------
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK SC}
+
+% ----------------------------
+% 页面设置与常用宏包
+% ----------------------------
+\usepackage{geometry}
+\geometry{left=1in, right=1in, top=1in, bottom=1in}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{calc}
+\usepackage{verbatim}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+% ----------------------------
+% 页眉页脚设置
+% ----------------------------
+% \pagestyle{fancy}
+\fancyhf{}
+% \fancyhead[L]{深圳大学实验报告}
+% \fancyhead[C]{}
+% \fancyhead[R]{}
+
+% ============================================================
+% 文档开始
+% ============================================================
+\begin{document}
+
+% ============================================================
+% 封面页
+% ============================================================
+\begin{titlepage}
+\centering
+\vspace*{2cm}
+\Huge{\textbf{深 \ 圳 \ 大 \ 学 \ 实 \ 验 \ 报 \ 告}}\\[1.5cm]
+{\Large\textbf{课程名称}\quad\underline{\makebox[8cm][c]{Python程序设计}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{项目名称}} \underline{\makebox[8cm][c]{图文多模态检索系统（Project 5）}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{学 \quad \quad 院}} \underline{\makebox[8cm][c]{人工智能学院}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{专 \quad \quad 业}} \underline{\makebox[8cm][c]{人工智能}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{指导教师}} \underline{\makebox[8cm][c]{舒婷}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{报 \quad 告 \quad 人}} \underline{\makebox[3cm][c]{郑贺元}} \hspace{0.5cm} \textbf{学号} \underline{\makebox[3cm][c]{2025681028}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{实验时间}} \underline{\makebox[8cm][c]{2026年12月上旬}}}\\[0.5cm]
+{\Large \noindent\makebox[3.2cm][l]{\textbf{提交时间}} \underline{\makebox[8cm][c]{2026年12月上旬}}}\\[1.5cm]
+\vfill
+\Large{\textbf{教务处制}}
+\end{titlepage}
+\newpage
+
+% ============================================================
+% 正文部分
+% ============================================================
+
+\section{Objectives}
+
+本实验的目标是把前四次 Python 作业的模块组合成一个可运行的图文互搜应用：输入英文短语（如 \texttt{a panda}）返回最相关的图片；上传一张图片返回最相关的说明文字。与此同时，完成 Project 4 中图像编码器、文本编码器与 CLIP 目标函数的 \textcolor{red}{45 处 TODO 空位}，理解图像与文字如何被映射到同一个 512 维向量空间。
+
+最终交付包括：可复现的代码仓库、包含运行方法与检查结果的 README，以及本实验报告。代码地址：\url{https://github.com/2058226971/szu-python-p5-multimodal-retrieval-2025681028}。
+
+\section{Overview}
+
+系统由三个新增/复用模块组成，整体结构如 Figure~\ref{fig:arch} 所示。
+
+\begin{enumerate}
+\item[Spot 1] \textbf{复用编码器}：图像塔来自 Project 1，文本塔与对比损失来自 Project 4。两者都输出 \textcolor{red}{L2 归一化的 512 维特征}，因此可以直接做点积比较。
+\item[Spot 2] \textbf{本地图库}：把 10 张演示图片、原始文字、以及图像/文本两组特征存成 \texttt{records.json} + \texttt{features.npz} + 图片文件，检索时无需重新编码全库。
+\item[Spot 3] \textbf{网页与分数图}：用 FastAPI + Uvicorn 提供文字搜索框与图片上传，用 Matplotlib 为每次查询画出 10 行候选的相似度柱状图，\textcolor{red}{Top-3 用红色高亮}。
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{figs/architecture.png}
+\caption{Project 5 系统架构：网页、双编码器、本地图库、相似度排序与分数图。}
+\label{fig:arch}
+\end{figure}
+
+\section{Implementations}
+
+\begin{enumerate}
+\item[Part 1 — 图像编码器] 将 $[B,3,224,224]$ 图像切分为 49 个 $32\times32$ patch，投影到 768 维后拼接 CLS token 并加位置编码，经过 12 层 Transformer（12 头注意力），取 CLS 经 \texttt{visual.proj} 投影并 \textcolor{red}{L2 归一化}为 $[B,512]$。注意力部分实现 Q/K/V 投影、缩放点积、softmax、多头拼接与输出投影；Transformer 块实现两次 LayerNorm 与两次残差连接。
+\item[Part 2 — 文本编码器] BPE 分词得到 $[B,77]$ token，查词嵌入加位置编码，经过 12 层 \textcolor{red}{因果注意力}（8 头），再取序列中第一个 EOT（token 49407）位置的特征，经 \texttt{text\_projection} 投影并归一化到 $[B,512]$。因果掩码避免未来 token 影响 EOT 表示。
+\item[Part 3 — 检索与损失] 余弦相似度即 $\text{images}\cdot\text{texts}^{\top}$，得到 $[N,M]$ 分数矩阵；\texttt{rank} 按分数降序返回下标（从 0 开始），故 PPT 中的 Row 08 对应 \texttt{db[7]}。训练目标使用 \textcolor{red}{对称 CLIP 对比损失}：两个方向的交叉熵取平均，并用 $\exp(\text{logit\_scale})$ 缩放 logits。Web 端提供 \texttt{/search/text}、\texttt{/search/image} 与 \texttt{/api/search} 三种入口。
+\end{enumerate}
+
+\section{Results}
+
+Project 4 的检查结果：
+
+\begin{verbatim}
+PASS: image/text embeddings agree with teacher FP32 reference
+PASS: symmetric CLIP loss = 1.2921942248535493e-05
+Passed 10/10 curated examples; 10 candidates
+\end{verbatim}
+
+\textcolor{red}{图像与文本向量均与教师 FP32 参考对齐，10 个精选检索案例全部通过}。Project 5 网页端实测如下：
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+查询 & 第一名 & 相似度 \\
+\hline
+\texttt{a panda} & 第 08 行熊猫图片 & 0.7133 \\
+熊猫图片上传 & ``A panda relaxing at the Chengdu \ldots'' & 0.8119 \\
+\hline
+\end{tabular}
+\end{center}
+
+该数值与课程 PPT 示例一致。每次检索还会输出 10 行候选的柱状图，红色为 Top-3。所有测试均在本地 CPU、无需联网的条件下完成。
+
+\section{Discussion}
+
+本实现的优点是直接复用课程提供的 OpenCLIP 微调权重，数值与教师参考严格对齐；特征预计算后网页响应很快，且不需要 GPU。局限在于演示图库只有 10 张图片，\textcolor{red}{10/10 案例通过不代表全量数据集准确率}；模型词表以英文为主，中文查询尚未支持；首次启动需要加载约 585 MB 权重，耗时略长。
+
+后续改进方向：把特征缓存与图片解码异步化、扩大图库规模、替换支持中文的文本编码器。复现方法、依赖版本和 GitHub 链接均写在仓库 README 中：\url{https://github.com/2058226971/szu-python-p5-multimodal-retrieval-2025681028}。
+
+\newpage
+
+% ============================================================
+% 批阅与成绩评定页
+% ============================================================
+% 绘制正文外框（包含批阅区域）
+\begin{tikzpicture}[remember picture, overlay]
+\draw[thick] ($(current page.north west)+(2cm,-3cm)$) rectangle ($(current page.south east)+(-2cm,3.5cm)$);
+\end{tikzpicture}
+\vspace{1cm}
+
+% 批阅区
+\noindent \textbf{指导教师批阅意见：}
+\vspace{6cm}
+\hfill
+\vspace{1cm}
+\noindent \textbf{成绩评定：}
+\vspace{2cm}
+\hfill
+\noindent \textbf{指导教师签字：}\quad\quad\quad\quad\quad\\[0.5cm]
+\noindent \hfill \textbf{年}\quad\quad \textbf{月}\quad\quad \textbf{日}\quad
+\vspace{1cm}
+
+% 备注部分
+\noindent \textbf{备注：}
+% 框外的注释
+\begin{tikzpicture}[remember picture, overlay]
+\node[
+anchor=north west, inner sep=0pt, text width=\dimexpr\paperwidth-4cm\relax
+] at ($(current page.south west)+(2cm,3.1cm)$) {
+\begin{minipage}{\dimexpr\paperwidth-4cm\relax}
+\small
+\noindent \textbf{注：}\;1、报告内的项目或内容设置，可根据实际情况加以调整和补充。\\[0.2cm]
+\phantom{\textbf{注：}\;}2、教师批改学生实验报告时间应在学生提交实验报告时间后 10 日内。
+\end{minipage}
+};
+\end{tikzpicture}
+
+% ============================================================
+% 文档结束
+% ============================================================
+\end{document}
