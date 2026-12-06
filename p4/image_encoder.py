@@ -3,218 +3,175 @@ import numpy as np
 
 
 class LayerNorm:
+    """课程给的：对每个 token 的特征做归一化，输入输出都是 [B,L,D]。"""
+
     def __init__(self, weight, bias):
         self.weight = weight
         self.bias = bias
 
     def __call__(self, x):
-        """Provided: Normalize each token's features; input/output [B,L,D]."""
-        # Step 1: Average the last axis and retain it for broadcasting; [B,L,1].
-        mean = x.mean(axis=-1, keepdims=True)
-
-        # Step 2: Subtract the mean from each feature; [B,L,D].
-        centered = x - mean
-
-        # Step 3: Average squared deviations to obtain the variance; [B,L,1].
+        # 先把特征减均值、除以标准差，拉回差不多的尺度。
+        # 分母里加 1e-5 纯粹是防止方差为 0 的时候除零炸掉。
+        mean = x.mean(axis=-1, keepdims=True)                       # [B,L,1]，留着维度方便广播
+        centered = x - mean                                         # [B,L,D]
         variance = (centered * centered).mean(axis=-1, keepdims=True)
-
-        # Step 4: Divide by sqrt(variance + 1e-5) to avoid division by zero.
         normalized = centered / np.sqrt(variance + 1e-5)
-
-        # Step 5: Apply the learned scale and bias by broadcasting; [B,L,D].
+        # 别忘了乘可学习的 scale、加 bias，这两个值是从权重文件里读出来的
         return normalized * self.weight + self.bias
 
 
 class MultiHeadAttention:
     def __init__(self, weights, prefix, heads):
-        self.qkv_weight = weights[prefix + '.in_proj_weight']  # [3D,D]
-        self.qkv_bias = weights[prefix + '.in_proj_bias']      # [3D]
-        self.out_weight = weights[prefix + '.out_proj.weight'] # [D,D]
+        # OpenCLIP 把 Q/K/V 三个投影打包在一个矩阵里，所以形状是 [3D, D]
+        self.qkv_weight = weights[prefix + '.in_proj_weight']
+        self.qkv_bias = weights[prefix + '.in_proj_bias']        # [3D]
+        self.out_weight = weights[prefix + '.out_proj.weight']   # [D, D]
         self.out_bias = weights[prefix + '.out_proj.bias']
         self.heads = heads
         self.width = self.out_bias.shape[0]
-        self.head_dim = self.width // heads                  # 64
+        self.head_dim = self.width // heads    # 768/12=64，512/8 也是 64
 
     def split_heads(self, x):
-        """TODO-02: Split D features into H heads; D=768,H=12 or D=512,H=8."""
-        # Step 1: Separate head and feature axes; [B,L,D] -> [B,L,H,64]. [TODO-02]
-        split = x.reshape(x.shape[0], x.shape[1], self.heads, self.head_dim)
-
-        # Step 2: Move the head axis before tokens; [B,L,H,64] -> [B,H,L,64]. [TODO-02]
-        return split.transpose(0, 2, 1, 3)
+        """TODO-02：把 D 维拆成 H 个头，每头 64 维（图像 768/12，文本 512/8）。"""
+        # 先把"头"这个轴切出来，再挪到 token 前面。
+        # 这样后面每个头各算各的注意力，互不干扰。
+        split = x.reshape(x.shape[0], x.shape[1], self.heads, self.head_dim)  # [B,L,H,64]
+        return split.transpose(0, 2, 1, 3)                                     # [B,H,L,64]
 
     def __call__(self, x, causal=False):
-        """TODO-03: Compute H-head attention; input/output [B,L,D]."""
-        # Step 1: Apply the combined linear projection; [B,L,D] -> [B,L,3D]. [TODO-03]
-        # Original OpenCLIP linear weights are [out,in], so use weight.T.
-        projected = x @ self.qkv_weight.T + self.qkv_bias
+        """TODO-03：算多头注意力，输入输出都是 [B,L,D]。"""
+        # 一次线性变换同时拿到 Q、K、V。注意 OpenCLIP 存的权重是 [out,in]，
+        # 所以要转置一下再乘；我一开始直接乘，结果全对不上。
+        projected = x @ self.qkv_weight.T + self.qkv_bias         # [B,L,D] -> [B,L,3D]
+        q, k, v = np.split(projected, 3, axis=-1)                  # 三个都是 [B,L,D]
 
-        # Step 2: Slice the last axis into three D-feature arrays Q, K and V. [TODO-03]
-        q, k, v = np.split(projected, 3, axis=-1)
-
-        # Step 3: Split each array into H heads; [B,L,D] -> [B,H,L,64]. (provided)
+        # Q、K、V 都按头拆开
         q = self.split_heads(q)
         k = self.split_heads(k)
         v = self.split_heads(v)
 
-        # Step 4: Transpose K's last two axes; [B,H,L,64] -> [B,H,64,L]. [TODO-03]
-        k = k.transpose(0, 1, 3, 2)
+        # K 转置一下才能跟 Q 做内积。除以 sqrt(64) 是因为分数太大时
+        # softmax 会挤成 one-hot，训练不稳定。
+        k = k.transpose(0, 1, 3, 2)                                # [B,H,64,L]
+        scores = (q @ k) / math.sqrt(self.head_dim)                # [B,H,L,L]
 
-        # Step 5: Multiply Q by K-transposed and divide by sqrt(64); [B,H,L,L]. [TODO-03]
-        scores = (q @ k) / math.sqrt(self.head_dim)
-
-        # Step 6: This OpenCLIP checkpoint has no text padding-key mask. (provided)
-        # Causal attention prevents future PAD tokens from affecting the EOT token.
-
-        # Step 7: For causal text attention, hide keys after each query position. (provided)
-        # A query at position i can only see keys 0 through i.
+        # 这个 checkpoint 没有 padding mask；文本那边靠因果掩码挡住"未来"的 token。
+        # 也就是第 i 个位置只能看 0..i，后面的全设成很大的负数，exp 之后就接近 0。
         if causal:
             for query in range(x.shape[1]):
                 scores[:, :, query, query + 1:] = -1e9
 
-        # Step 8: Subtract each row's maximum before exponentiating; [B,H,L,1]. [TODO-03]
-        scores = scores - scores.max(axis=-1, keepdims=True)
-
-        # Step 9: Exponentiate the shifted scores; [B,H,L,L]. [TODO-03]
-        weights = np.exp(scores)
-
-        # Step 10: Divide by each row's sum to obtain attention probabilities. [TODO-03]
+        # softmax 老套路：先减每行最大值保证数值稳定，exp 完再除以行和
+        scores = scores - scores.max(axis=-1, keepdims=True)       # [B,H,L,1]
+        weights = np.exp(scores)                                   # [B,H,L,L]
         weights = weights / weights.sum(axis=-1, keepdims=True)
 
-        # Step 11: Weight the values by these probabilities; [B,H,L,64]. [TODO-03]
-        attended = weights @ v
-
-        # Step 12: Move tokens before heads; [B,H,L,64] -> [B,L,H,64]. [TODO-03]
-        attended = attended.transpose(0, 2, 1, 3)
-
-        # Step 13: Join H heads back into D features; [B,L,H,64] -> [B,L,D]. [TODO-03]
-        merged = attended.reshape(x.shape[0], x.shape[1], self.width)
-
-        # Step 14: Apply the output linear projection; [B,L,D]. [TODO-03]
+        # 用这些概率给 V 加权求和，再把 H 个头拼回 D 维，最后过一遍输出投影
+        attended = weights @ v                                     # [B,H,L,64]
+        attended = attended.transpose(0, 2, 1, 3)                  # [B,L,H,64]
+        merged = attended.reshape(x.shape[0], x.shape[1], self.width)  # [B,L,D]
         return merged @ self.out_weight.T + self.out_bias
+
 
 class GELU:
     def __call__(self, x):
-        """Provided: Exact OpenCLIP GELU using basic loops and standard-library erf."""
-        # Step 1: Flatten the array to visit scalar values with a plain Python loop.
+        """课程给的：用 math.erf 精确复现 OpenCLIP 的 GELU，没用近似公式。"""
+        # 这里故意用 Python 循环，是为了和教师实现逐位对齐；换成向量化会有微小误差。
         values = x.reshape(-1)
         activated = []
-
-        # Step 2: Evaluate erf(x/sqrt(2)); math.erf is a Python standard-library function.
         divisor = math.sqrt(2.0)
         for value in values:
             activated.append(math.erf(float(value) / divisor))
-
-        # Step 3: Restore the original shape and float32 dtype.
         erf_values = np.array(activated, dtype='float32').reshape(x.shape)
-
-        # Step 4: Apply GELU(x)=0.5*x*(1+erf(x/sqrt(2))), matching the actual weights.
+        # GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
         return 0.5 * x * (1.0 + erf_values)
 
 
 class TransformerBlock:
+    """一层 Transformer：注意力 + MLP，两条支路都带 LayerNorm 和残差。"""
+
     def __init__(self, weights, prefix, heads):
-        self.norm1 = LayerNorm(weights[prefix+'.ln_1.weight'],weights[prefix+'.ln_1.bias'])
-        self.norm2 = LayerNorm(weights[prefix+'.ln_2.weight'],weights[prefix+'.ln_2.bias'])
-        self.attention = MultiHeadAttention(weights,prefix+'.attn',heads)
-        self.fc1_weight = weights[prefix+'.mlp.c_fc.weight']  # [4D,D]
-        self.fc1_bias = weights[prefix+'.mlp.c_fc.bias']
-        self.fc2_weight = weights[prefix+'.mlp.c_proj.weight']  # [D,4D]
-        self.fc2_bias = weights[prefix+'.mlp.c_proj.bias']
+        self.norm1 = LayerNorm(weights[prefix + '.ln_1.weight'], weights[prefix + '.ln_1.bias'])
+        self.norm2 = LayerNorm(weights[prefix + '.ln_2.weight'], weights[prefix + '.ln_2.bias'])
+        self.attention = MultiHeadAttention(weights, prefix + '.attn', heads)
+        self.fc1_weight = weights[prefix + '.mlp.c_fc.weight']    # [4D, D]
+        self.fc1_bias = weights[prefix + '.mlp.c_fc.bias']
+        self.fc2_weight = weights[prefix + '.mlp.c_proj.weight']  # [D, 4D]
+        self.fc2_bias = weights[prefix + '.mlp.c_proj.bias']
         self.gelu = GELU()
 
     def __call__(self, x, causal=False):
-        """TODO-04: Connect attention, MLP and residual paths; [B,L,D]."""
-        # Step 1: Normalize features before attention; [B,L,D]. [TODO-04]
+        """TODO-04：把注意力、MLP 和两条残差接起来。"""
+        # 标准的 pre-norm：先归一化再进注意力，输出加回原输入
         y = self.norm1(x)
-
-        # Step 2: Run attention with the supplied causal settings. [TODO-04]
         y = self.attention(y, causal=causal)
+        x = x + y                          # 第一条残差
 
-        # Step 3: Add the attention output to the original input (first residual). [TODO-04]
-        x = x + y
-
-        # Step 4: Normalize again before the MLP; [B,L,D]. [TODO-04]
+        # MLP 这边是 D -> 4D -> D，中间夹一个 GELU
         y = self.norm2(x)
-
-        # Step 5: Apply the first linear layer; [B,L,D] -> [B,L,4D]. [TODO-04]
-        y = y @ self.fc1_weight.T + self.fc1_bias
-
-        # Step 6: Apply GELU to the 4D hidden features. [TODO-04]
+        y = y @ self.fc1_weight.T + self.fc1_bias    # [B,L,D] -> [B,L,4D]
         y = self.gelu(y)
+        y = y @ self.fc2_weight.T + self.fc2_bias    # [B,L,4D] -> [B,L,D]
+        return x + y                       # 第二条残差
 
-        # Step 7: Apply the second linear layer; [B,L,4D] -> [B,L,D]. [TODO-04]
-        y = y @ self.fc2_weight.T + self.fc2_bias
-
-        # Step 8: Add the MLP output to x (second residual); [B,L,D]. [TODO-04]
-        return x + y
 
 class ImageEncoder:
     def __init__(self, weights):
-        self.patch_weight = weights['visual.conv1.weight'].reshape(768, 3072) # [768,3072]
+        # 把卷积核拉平成矩阵 [768,3,32,32] -> [768,3072]，patchify 以后直接矩阵乘就行
+        self.patch_weight = weights['visual.conv1.weight'].reshape(768, 3072)
         self.cls = weights['visual.class_embedding'].reshape(1, 1, 768)
-        self.position = weights['visual.positional_embedding']             # [50,768]
+        # 50 = 1 个 CLS + 49 个 patch，位置编码是学出来的，不是算出来的
+        self.position = weights['visual.positional_embedding']
         self.pre_norm = LayerNorm(weights['visual.ln_pre.weight'], weights['visual.ln_pre.bias'])
         self.blocks = []
         for layer in range(12):
             prefix = 'visual.transformer.resblocks.' + str(layer)
             self.blocks.append(TransformerBlock(weights, prefix, 12))
         self.post_norm = LayerNorm(weights['visual.ln_post.weight'], weights['visual.ln_post.bias'])
-        self.projection = weights['visual.proj']                           # [768,512]
+        self.projection = weights['visual.proj']                   # [768,512]
 
     def patchify(self, images):
-        """TODO-01: Split [B,3,224,224] into forty-nine 32x32 patches; [B,49,3072]."""
-        # Step 1: Separate patch-grid axes from pixels; [B,3,7,32,7,32]. [TODO-01]
+        """TODO-01：把 [B,3,224,224] 切成 49 个 32x32 的 patch，输出 [B,49,3072]。"""
+        # 224 / 32 = 7，所以就是 7×7 个小块。
+        # 下面这个 reshape 看着绕，其实就是把"第几行、第几列"从像素维度里拆出来。
         grid = images.reshape(images.shape[0], 3, 7, 32, 7, 32)
 
-        # Step 2: Put patch rows/columns before patch pixels; [B,7,7,3,32,32]. [TODO-01]
-        grid = grid.transpose(0, 2, 4, 1, 3, 5)
+        # 把 patch 的行列挪到像素前面，顺序才是从上到下、从左到右
+        grid = grid.transpose(0, 2, 4, 1, 3, 5)                    # [B,7,7,3,32,32]
 
-        # Step 3: Flatten in row-major patch order; 49 patches, 3*32*32=3072 pixels. [TODO-01]
+        # 每个 patch 摊平成 3*32*32=3072 个数
         return grid.reshape(images.shape[0], 49, 3072)
 
     def embed(self, images):
-        """TODO-05: Build visual tokens and add learned positions; [B,50,768]."""
-        # Step 1: Turn the pixels into forty-nine patch vectors; [B,49,3072]. (provided)
-        patches = self.patchify(images)
+        """TODO-05：拼出视觉 token 并加上位置编码，输出 [B,50,768]。"""
+        patches = self.patchify(images)                             # [B,49,3072]
 
-        # Step 2: Project each patch to 768 features; [B,49,768]. [TODO-05]
-        # The original patch convolution has no bias and uses [out,in] weights.
-        patch_tokens = patches @ self.patch_weight.T
+        # 线性投影到 768 维。原始卷积没有 bias，权重还是 [out,in]，所以转置
+        patch_tokens = patches @ self.patch_weight.T               # [B,49,768]
 
-        # Step 3: Repeat the CLS token for every image; [1,1,768] -> [B,1,768]. (provided)
-        cls = np.tile(self.cls, (images.shape[0], 1, 1))
+        # CLS 只有一个，复制 B 份，跟每个 patch 拼在一起
+        cls = np.tile(self.cls, (images.shape[0], 1, 1))           # [B,1,768]
+        tokens = np.concatenate([cls, patch_tokens], axis=1)       # [B,50,768]
 
-        # Step 4: Prepend CLS to the patch sequence; [B,50,768]. [TODO-05]
-        tokens = np.concatenate([cls, patch_tokens], axis=1)
-
-        # Step 5: Add the learned position vectors by broadcasting; [B,50,768]. [TODO-05]
+        # 加上位置编码，模型才知道每个 patch 在原图的哪个位置
         return tokens + self.position
 
     def __call__(self, images):
-        """TODO-06: Return unit-length image vectors; [B,512]."""
-        # Step 1: Build patch/CLS embeddings; [B,50,768]. (provided)
-        x = self.embed(images)
-
-        # Step 2: Normalize the visual tokens before the Transformer. [TODO-06]
+        """TODO-06：输出单位长度的图像向量 [B,512]。"""
+        x = self.embed(images)                                     # [B,50,768]
         x = self.pre_norm(x)
 
-        # Step 3: Run all 12 Transformer layers with all image tokens visible. [TODO-06]
+        # 12 层 Transformer；图像这边不做 causal，所有 patch 互相可见
         for block in self.blocks:
             x = block(x)
 
-        # Step 4: Select CLS at token zero; [B,50,768] -> [B,768]. [TODO-06]
-        cls = x[:, 0, :]
+        # 取第 0 个 token，也就是 CLS，用它代表整张图
+        cls = x[:, 0, :]                                           # [B,768]
 
-        # Step 5: Normalize CLS, then project into the shared space; [B,512]. [TODO-06]
-        # visual.proj is already [in,out], so do NOT transpose it.
-        output = self.post_norm(cls) @ self.projection
+        # visual.proj 本来就是 [in,out]，这里千万别转置（跟上面的卷积权重相反）
+        output = self.post_norm(cls) @ self.projection             # [B,512]
 
-        # Step 6: Sum squared features, then take sqrt for row lengths; [B,1]. [TODO-06]
+        # 最后做 L2 归一化，这样后面点积就是余弦相似度了
         lengths = np.sqrt((output * output).sum(axis=-1, keepdims=True))
-
-        # Step 7: Clamp lengths below 1e-12 with boolean indexing. [TODO-06]
-        lengths[lengths < 1e-12] = 1e-12
-
-        # Step 8: Divide each vector by its length using broadcasting; [B,512]. [TODO-06]
+        lengths[lengths < 1e-12] = 1e-12    # 防止零向量除零
         return output / lengths

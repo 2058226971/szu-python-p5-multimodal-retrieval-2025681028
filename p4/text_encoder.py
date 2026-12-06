@@ -4,41 +4,37 @@ from image_encoder import LayerNorm, TransformerBlock
 
 class TextEncoder:
     def __init__(self, weights):
-        self.embedding = weights['token_embedding.weight'] # [49408,512]
-        self.position = weights['positional_embedding']    # [77,512]
+        self.embedding = weights['token_embedding.weight']   # [49408,512]，词表 49408 个词
+        self.position = weights['positional_embedding']      # [77,512]，一句话最多 77 个 token
         self.blocks = []
         for layer in range(12):
             prefix = 'transformer.resblocks.' + str(layer)
+            # 文本塔是 8 个头，图像塔是 12 个头，这里别顺手抄错
             self.blocks.append(TransformerBlock(weights, prefix, 8))
         self.post_norm = LayerNorm(weights['ln_final.weight'], weights['ln_final.bias'])
-        self.projection = weights['text_projection']       # [512,512]
+        self.projection = weights['text_projection']         # [512,512]
 
     def embed(self, tokens):
-        """Provided: Look up word vectors and add the learned positions."""
-        # Step 1: Gather one 512-feature vector per token; [B,77,512].
-        words = self.embedding[tokens]
-
-        # Step 2: Add positions by broadcasting over the batch axis.
+        """课程给的：查词向量，再加上每个位置的编码。"""
+        words = self.embedding[tokens]                       # [B,77,512]
         return words + self.position
 
     def __call__(self, tokens):
-        """TODO-07: Pool the EOT text token and return unit vectors; [B,512]."""
-        # Step 1: Look up word vectors and add positions; [B,77,512]. (provided)
+        """TODO-07：取 EOT 位置的向量，输出单位长度的文本特征 [B,512]。"""
         x = self.embed(tokens)
 
-        # Step 2: Run all 12 Transformer layers, hiding future tokens. [TODO-07]
-        # This actual OpenCLIP tower uses causal attention without a padding mask.
+        # 12 层 Transformer。文本这里必须开 causal，
+        # 不然 EOT 会"看到"它后面的 PAD，句子的表示就被污染了。
         for block in self.blocks:
             x = block(x, causal=True)
 
-        # Step 3: Apply feature normalization to all output tokens; [B,77,512]. (provided)
         x = self.post_norm(x)
 
-        # Step 4: Locate the first EOT=49407 token for each sample; [B]. [TODO-07]
-        # EOT is the largest token ID; a basic loop also handles EOT inside user text.
+        # 找每条样本第一个 EOT（token 49407）的位置。
+        # EOT 是词表里最大的 id，句子正常结束时都会带上它。
         eot_positions = []
         for row in tokens:
-            position = len(row) - 1
+            position = len(row) - 1        # 兜底：万一没找到，就取最后一个位置
             for index, token in enumerate(row):
                 if int(token) == 49407:
                     position = index
@@ -46,19 +42,14 @@ class TextEncoder:
             eot_positions.append(position)
         eot_positions = np.array(eot_positions, dtype='int64')
 
-        # Step 5: Slice one EOT vector per sample, then stack; [B,512]. [TODO-07]
+        # 把每条样本 EOT 那一行的特征取出来，堆成 [B,512]
         output = np.stack([x[i, eot_positions[i], :] for i in range(x.shape[0])])
 
-        # Step 6: Project pooled vectors into the shared space; [B,512]. [TODO-07]
-        # text_projection is [in,out]; do NOT transpose it.
+        # text_projection 本身就是 [in,out]，不要转置（跟 QKV 那边的约定相反）
         output = output @ self.projection
 
-        # Step 7: Sum squared features, then take sqrt for row lengths; [B,1]. (provided)
+        # L2 归一化，跟图像向量放到同一把尺子上，后面才能直接算余弦相似度
         squared = output * output
         lengths = np.sqrt(squared.sum(axis=-1, keepdims=True))
-
-        # Step 8: Clamp lengths below 1e-12 with boolean indexing. (provided)
         lengths[lengths < 1e-12] = 1e-12
-
-        # Step 9: Divide each vector by its length using broadcasting; [B,512]. (provided)
         return output / lengths

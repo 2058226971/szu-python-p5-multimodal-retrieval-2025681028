@@ -10,7 +10,7 @@ from text_encoder import TextEncoder
 
 class CLIP:
     def __init__(self, path=None):
-        """Provided: Load only the fine-tuned OpenCLIP parameters and original BPE."""
+        """课程给的：只加载微调过的 OpenCLIP 参数，以及原来的 BPE 合并表。"""
         if path is None:
             path = Path(__file__).resolve().parent / 'openclip.npz'
         self.weights = {}
@@ -26,60 +26,53 @@ class CLIP:
         self.text_encoder = TextEncoder(self.weights)
 
     def encode_image(self, path):
+        """一张图片 -> 512 维的单位向量。"""
         return self.image_encoder(self.preprocess_image(path))
 
     def encode_text(self, text):
+        """一句英文 -> 512 维的单位向量。"""
         return self.text_encoder(self.preprocess_text(text))
 
     def similarity(self, images, texts):
-        """TODO-08: Compare normalized image/text vectors; return [N,M]."""
-        # Step 1: Transpose text vectors; [M,512] -> [512,M]. (provided)
+        """TODO-08：算图文相似度矩阵，形状 [N,M]。"""
+        # 两边都做过 L2 归一化了，所以点积就等于余弦相似度，不用再除模长。
+        # 文本矩阵转置一下，[N,512] @ [512,M] 正好得到 [N,M]。
         transposed = texts.T
-
-        # Step 2: Multiply images [N,512] by texts [512,M] to obtain cosine scores. [TODO-08]
         return images @ transposed
 
     def contrastive_loss(self, images, texts):
-        """TODO-09: Average image-to-text/text-to-image cross-entropy for B pairs."""
-        # Step 1: Compute paired-batch cosine similarities; [B,B]. [TODO-09]
+        """TODO-09：两个检索方向的交叉熵求平均。"""
+        # 一批 B 对图文，先算出 B×B 的相似度矩阵
         cosine = self.similarity(images, texts)
 
-        # Step 2: Exponentiate the learned inverse-temperature parameter. (provided)
+        # logit_scale 存的是对数，要 exp 一下才是真正的缩放系数
         scale = np.exp(self.weights['logit_scale'])
-
-        # Step 3: Multiply cosine scores by this scale to obtain logits; [B,B]. [TODO-09]
         logits = cosine * scale
 
-        # Step 4: Process both retrieval directions (loop scaffold provided).
-        # For either direction, row i's correct candidate is column i.
+        # CLIP 是双向对比：图找文、文找图，两个方向都要算。
+        # 不管哪个方向，第 i 行的正确答案都在第 i 列。
         losses = []
         for direction in (logits, logits.T):
-            # Step 5: Subtract each row's maximum for numerical stability. (provided)
+            # 先减每行最大值，exp 才不会溢出（数值稳定）
             row_max = direction.max(axis=1, keepdims=True)
             shifted = direction - row_max
 
-            # Step 6: Exponentiate, then sum over candidates in each row; [B]. [TODO-09]
+            # 每行的分母：所有候选的 exp 之和
             row_sums = np.exp(shifted).sum(axis=1)
 
-            # Step 7: Use standard-library log(sum) minus the correct-pair logit. [TODO-09]
-            # -log(p_correct) = log(sum(exp(shifted))) - shifted[i,i].
+            # 交叉熵 = log(sum(exp)) - 正确那格的分数
             row_losses = []
             for i in range(shifted.shape[0]):
                 row_losses.append(math.log(float(row_sums[i])) - float(shifted[i, i]))
 
-            # Step 8: Average row losses for this retrieval direction. [TODO-09]
+            # 这一方向 B 个样本取平均
             losses.append(float(np.mean(row_losses)))
 
-        # Step 9: Average the two directions and return a Python scalar. [TODO-09]
+        # 两个方向再取平均，返回一个 Python 浮点数
         return float((losses[0] + losses[1]) / 2.0)
 
     def rank(self, scores):
-        """Provided: Rank candidates using Python's stable basic list sorting."""
-        # Step 1: Create candidate indices using the standard range/list functions.
+        """课程给的：按分数降序排，返回下标（从 0 开始）。"""
         order = list(range(len(scores)))
-
-        # Step 2: Sort indices by descending score; stable ties keep original order.
         order.sort(key=lambda index: -float(scores[index]))
-
-        # Step 3: Return integer indices; order[:5] gives Top-5.
         return np.array(order, dtype='int64')
