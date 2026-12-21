@@ -19,6 +19,10 @@ import matplotlib
 matplotlib.use("Agg")       # 服务器没有显示器，用 Agg 后端画图，别弹窗口
 import matplotlib.pyplot as plt
 
+# 让柱状图里的中文正常显示（默认字体缺中文会变成方块）
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS"]
+plt.rcParams["axes.unicode_minus"] = False
+
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles

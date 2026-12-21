@@ -5,6 +5,8 @@
 **实验 / 提交时间**：2026 年 12 月上旬  
 **仓库**：https://github.com/2058226971/szu-python-p5-multimodal-retrieval-2025681028
 
+> **面试演示视频**：[`final-project/demo.mp4`](final-project/demo.mp4) — 26 秒，展示文字搜图与图片搜文两条通路。直接在本仓库页面点开即可播放，无需部署环境。
+
 本仓库包含两部分：
 
 1. `p4/`：Project 4「NumPy 图文编码与检索」的完整实现（45 处 TODO 全部补齐）。
@@ -23,6 +25,7 @@
 │   └── demo_data/             # 10 个精选案例（图片 / JSON / 参考向量）
 ├── final-project/             # Project 5 应用
 │   ├── app.py                 # FastAPI 网页 + JSON API
+│   ├── demo.mp4               # 面试演示录播（文字搜图 + 图片搜文）
 │   ├── build_gallery.py       # 从案例元数据重建本地图库特征
 │   ├── model/                 # 与 P4 相同的编码器（不含大权重文件）
 │   ├── gallery/               # 图片文件 + records.json + features.npz
